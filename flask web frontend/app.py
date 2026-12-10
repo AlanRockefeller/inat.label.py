@@ -1452,6 +1452,8 @@ def _similar_inat_logins(query):
     except (requests.RequestException, ValueError, AttributeError) as e:
         api_error_logger.warning("iNaturalist user suggestion lookup failed for %r: %s", query, e)
         return []
+    if not isinstance(results, list):
+        return []
     suggestions = []
     for user in results:
         if not isinstance(user, dict):

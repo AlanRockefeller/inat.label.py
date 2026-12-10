@@ -66,6 +66,25 @@ def _find(username="mushroomfan55", taxon="Fungi"):
 UNKNOWN_USER = {"error": "Unknown user_id mushroomfan55", "status": 422}
 
 
+def test_malformed_suggestion_results_still_say_no_such_user():
+    for results in (1, "mushroomfan5", {"login": "mushroomfan5"}):
+        fake = _fake_inat(_http_error(422, UNKNOWN_USER))
+        fake_results = _results(results)
+
+        def fake_with_bad_suggestions(url, **kwargs):
+            if url.endswith("/v1/users/autocomplete"):
+                fake(url, **kwargs)
+                return fake_results
+            return fake(url, **kwargs)
+
+        with patch.object(labels_app, "inat_api_get", fake_with_bad_suggestions):
+            response = _find()
+        assert response.status_code == 404
+        error = response.get_json()["error"]
+        assert error.startswith("No iNaturalist user has the login 'mushroomfan55'.")
+        assert "suggests" not in error
+
+
 def test_unknown_login_says_no_such_user_instead_of_502():
     fake = _fake_inat(_http_error(422, UNKNOWN_USER))
     with patch.object(labels_app, "inat_api_get", fake), \
