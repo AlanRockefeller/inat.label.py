@@ -1421,6 +1421,66 @@ def _observation_used_as_taxon_error(taxon_id):
     return message
 
 
+# iNaturalist answers an observation search for a login that does not exist
+# with 422 {"error": "Unknown user_id <login>"}.  Users who typed a display name
+# or a misspelled login used to get a bare 502.
+INAT_UNKNOWN_USER_RE = re.compile(r"^Unknown user_id\b")
+INAT_USER_SUGGESTION_LIMIT = 5
+
+
+def _inat_error_text(exc):
+    """Return iNaturalist's own error string from a failed request, or ''."""
+    response = getattr(exc, "response", None)
+    try:
+        error = response.json().get("error")
+    except (AttributeError, TypeError, ValueError):
+        return ""
+    return error if isinstance(error, str) else ""
+
+
+def _similar_inat_logins(query):
+    """Return up to five 'login (Name)' strings iNaturalist suggests for ``query``.
+
+    Best effort: any failure, including throttling, just means no suggestions.
+    """
+    try:
+        results = inat_api_get(
+            "https://api.inaturalist.org/v1/users/autocomplete",
+            params={"q": query, "per_page": INAT_USER_SUGGESTION_LIMIT},
+            timeout=15,
+        ).json().get("results") or []
+    except (requests.RequestException, ValueError, AttributeError) as e:
+        api_error_logger.warning("iNaturalist user suggestion lookup failed for %r: %s", query, e)
+        return []
+    suggestions = []
+    for user in results:
+        if not isinstance(user, dict):
+            continue
+        login = user.get("login")
+        if not isinstance(login, str) or not login:
+            continue
+        name = user.get("name")
+        if isinstance(name, str) and name.strip() and name.strip().lower() != login.lower():
+            suggestions.append(f"{login} ({name.strip()})")
+        else:
+            suggestions.append(login)
+        if len(suggestions) >= INAT_USER_SUGGESTION_LIMIT:
+            break
+    return suggestions
+
+
+def _unknown_inat_user_error(username_raw, username_inat):
+    message = (
+        f"No iNaturalist user has the login {username_inat!r}. Enter the "
+        f"observer's login as it appears in their profile address "
+        f"(inaturalist.org/people/<login>), not their display name."
+    )
+    suggestions = _similar_inat_logins(username_raw)
+    if suggestions:
+        message += " Logins iNaturalist suggests: " + ", ".join(suggestions) + "."
+    return message
+
+
 def lookup_batch_internal(obs_inputs):
     # Prepare containers
     results = [{"input": oi} for oi in obs_inputs]
@@ -3437,6 +3497,14 @@ def find_observations():
                     )
         except requests.RequestException as e:
             status_code = getattr(getattr(e, "response", None), "status_code", None)
+            # An unknown login is also a 422.  iNaturalist reports it ahead of
+            # an unknown taxon, so check its own error text before the taxon.
+            if status_code == 422 and INAT_UNKNOWN_USER_RE.match(_inat_error_text(e)):
+                log_user_problem("inat_user_not_found", username=username_inat)
+                return (
+                    jsonify({"error": _unknown_inat_user_error(username_raw, username_inat)}),
+                    404,
+                )
             # iNaturalist answers an unknown taxon_id with 422.  The usual cause
             # is an observation ID typed under Taxon, so say so instead of 502.
             if status_code == 422 and taxon_input.isdigit():
